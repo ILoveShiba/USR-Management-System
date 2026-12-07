@@ -1,0 +1,84 @@
+rules_version = '2';
+
+// Cloud Firestore 安全性規則：強制 Google 帳號驗證 + 三級權限控管（LEVEL 3 / LEVEL 2 / LEVEL 1）
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedInWithGoogle() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function currentEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/authorized_users/$(currentEmail()));
+    }
+
+    function isAuthorizedUser() {
+      return isSignedInWithGoogle()
+        && exists(/databases/$(database)/documents/authorized_users/$(currentEmail()))
+        && userDoc().data.is_active == true;
+    }
+
+    function userRole() {
+      return userDoc().data.role;
+    }
+
+    function isLevel3() {
+      return isAuthorizedUser() && (userRole() == 'level3' || userRole() == 'admin');
+    }
+
+    function isLevel2() {
+      return isAuthorizedUser() && (userRole() == 'level2' || userRole() == 'editor');
+    }
+
+    // 授權帳號白名單集合
+    match /authorized_users/{userEmail} {
+      allow read: if isSignedInWithGoogle();
+      // LEVEL 3 管理者可管理授權帳號；首位登入者可自我初始化為 level3
+      allow create: if isLevel3() || (
+        isSignedInWithGoogle()
+        && currentEmail() == userEmail
+        && (request.resource.data.role == 'level3' || request.resource.data.role == 'admin')
+        && request.resource.data.is_active == true
+      );
+      allow update, delete: if isLevel3();
+    }
+
+    // 業務資料集合：所有登入者共用同一份資料，依角色等級控管增刪改查
+    match /{collection}/{docId} {
+      function isBusinessCollection() {
+        return collection in [
+          'staff',
+          'meetings',
+          'meeting_participants',
+          'kpis',
+          'meeting_types',
+          'usr_awards',
+          'competitions',
+          'teacher_communities'
+        ];
+      }
+
+      // LEVEL 1、2、3 皆可讀取同一份資料
+      allow read: if isBusinessCollection() && isAuthorizedUser();
+
+      // LEVEL 3 可新增任何資料；LEVEL 2 僅可新增標記自身為 created_by 的資料
+      allow create: if isBusinessCollection() && (
+        isLevel3() || (
+          isLevel2() && request.resource.data.created_by == currentEmail()
+        )
+      );
+
+      // LEVEL 3 可修改與刪除任何資料；LEVEL 2 僅可修改與刪除自己建立的資料
+      allow update, delete: if isBusinessCollection() && (
+        isLevel3() || (
+          isLevel2() && resource.data.created_by == currentEmail()
+        )
+      );
+    }
+  }
+}
